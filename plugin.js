@@ -354,7 +354,7 @@
 // como "facebookexternalhit/1.1" (el rastreador de vistas previas del
 // propio Facebook), que no está limitado.
 
-const VERSION = "0.4.1";
+const VERSION = "0.4.2";
 
 // La cara con la que se piden las páginas (un Chrome de escritorio).
 const UA_PAGINA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -936,6 +936,62 @@ function videosDeHtml(html) {
 // Respaldo plano: si el JSON no se dejó leer, los enlaces también se
 // encuentran a ojo en el HTML crudo. Las marcas a veces vienen
 // doble-escapadas (\"playable_url\"): se des-escapa y se caza otra vez.
+// v0.4.2 — LA CLASIFICACIÓN POR ETIQUETA (la receta Faceboost): Facebook
+// sirve los vídeos como DASH (audio y video en fragmentos separados) MÁS
+// un archivo «progressive» muxed que el player también pide; la etiqueta
+// viaja en el parámetro efg (base64url) decodificado a JSON (vencode_tag)
+// y en el parámetro tag. El progressive SIEMPRE gana.
+const B64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+function b64decUrl(s) {
+  s = String(s).replace(/-/g, "+").replace(/_/g, "/").replace(/[^A-Za-z0-9+\/]/g, "");
+  let out = "", bits = 0, acc = 0;
+  for (let i = 0; i < s.length; i++) {
+    const v = B64URL.indexOf(s.charAt(i));
+    if (v < 0) continue;
+    acc = ((acc << 6) | v) & 0xffffff;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out += String.fromCharCode((acc >> bits) & 0xff);
+      acc &= (1 << bits) - 1;
+    }
+  }
+  return out;
+}
+function limpiarUrlCruda(u) {
+  return String(u)
+    .replace(/\\u002[fF]/g, "/")
+    .replace(/\\\//g, "/")
+    .replace(/\\u([0-9a-fA-F]{4})/g, function (m, h) { return String.fromCharCode(parseInt(h, 16)); });
+}
+function claseDeMp4(u) {
+  try {
+    let tag = "", vtag = "";
+    const qi = u.indexOf("?");
+    if (qi >= 0) {
+      const partes = u.slice(qi + 1).split("&");
+      for (let i = 0; i < partes.length; i++) {
+        const p = partes[i];
+        const eq = p.indexOf("=");
+        if (eq < 0) continue;
+        const k = p.slice(0, eq);
+        const v = p.slice(eq + 1);
+        if (k === "tag") { try { tag = decodeURIComponent(v); } catch (e1) { tag = v; } }
+        else if (k === "efg") {
+          try {
+            const j = JSON.parse(b64decUrl(v));
+            vtag = String(j.vencode_tag || j.v_encode_tag || "");
+          } catch (e2) { /* efg ilegible: queda la etiqueta del tag */ }
+        }
+      }
+    }
+    const s = (vtag + " " + tag).toLowerCase();
+    if (s.indexOf("progressive") >= 0 || s.indexOf("sve_") >= 0 || s.indexOf("browser_native") >= 0) return "progressive";
+    if (s.indexOf("_audio") >= 0 || s.indexOf("vbr3_audio") >= 0) return "audio";
+    return "video";
+  } catch (e) { return "unknown"; }
+}
+
 function urlsCrudas(html) {
   const fuera = { hd: "", sd: "" };
   const cazas = [html];
@@ -957,6 +1013,29 @@ function urlsCrudas(html) {
         if (!fuera.sd) fuera.sd = u;
       }
     }
+  }
+  // v0.4.2 — LA CAZA CRUDA: si las etiquetas nombradas no vinieron,
+  // se cazan TODOS los .mp4 de video de fbcdn en la página y gana el
+  // «progressive» (muxed, audio+video) por su etiqueta; los fragmentos
+  // de solo-audio se descartan.
+  if (!fuera.hd && !fuera.sd) {
+    const mp4s = [];
+    const rx2 = /https?:(?:\\?\/){2}[^"'\s<>]*fbcdn[^"'\s<>]*\.mp4\?[^"'\s<>]*/g;
+    for (let c = 0; c < cazas.length; c++) {
+      let m2;
+      while ((m2 = rx2.exec(cazas[c])) !== null) {
+        const u2 = limpiarUrlCruda(m2[0]);
+        if (u2 && u2.indexOf(".mp4?") > 0 && mp4s.indexOf(u2) < 0) mp4s.push(u2);
+      }
+    }
+    let prog = "", otro = "";
+    for (let i = 0; i < mp4s.length; i++) {
+      const clase = claseDeMp4(mp4s[i]);
+      if (clase === "progressive") { if (!prog) prog = mp4s[i]; }
+      else if (clase !== "audio" && !otro) otro = mp4s[i];
+    }
+    if (prog) fuera.hd = prog;
+    else if (otro) fuera.sd = otro;
   }
   return fuera;
 }
@@ -1692,7 +1771,11 @@ export async function search(query) {
   // ¿Nombre de una página? (los nombres de Facebook no llevan espacios)
   if (/^[A-Za-z0-9.\-_]{2,60}$/.test(q)) {
     trazaBusqueda = "página: " + q;
-    const items = await itemsDePagina(q, 30, "");
+    // v0.4.2 — TOPE DE 9 s (el informe del teléfono: la búsqueda moría
+    // contra los 15 s de Kino con «Ningún plugin respondió»): la página
+    // en vivo corre con cinta y si no llega, la memoria local responde.
+    let items = [];
+    try { items = (await conTope(itemsDePagina(q, 30, ""), 9000)) || []; } catch (ePag) { items = []; }
     if (items.length > 0) return items;
     // La página no trajo vídeos: queda la búsqueda LOCAL en la
     // memoria (la puerta de palabras de Facebook está cerrada).
@@ -1719,8 +1802,9 @@ export async function search(query) {
   const slugTexto = slugDe(q.replace(/ /g, ""));
   if (slugTexto) {
     trazaBusqueda = "página (por nombre): " + slugTexto + " ‖ " + trazaBusqueda;
-    const items = await itemsDePagina(slugTexto, 30, "");
-    if (items.length > 0) return items;
+    let itemsT = [];
+    try { itemsT = (await conTope(itemsDePagina(slugTexto, 30, ""), 9000)) || []; } catch (eT) { itemsT = []; }
+    if (itemsT.length > 0) return itemsT;
   }
   const nMemoria = cargarMemoria().length;
   throw kino.error("not_found", "sin resultados locales: " + q.slice(0, 60), {
@@ -1959,12 +2043,14 @@ export async function resolve(ref, options) {
     const id = ref.slice(2);
     const dirReel = "https://www.facebook.com/reel/" + id;
     const intentos = [
-      dirReel,
-      // EL TESTIGO: el reproductor público de incrustar. Es el que usan
-      // las webs para meter vídeos de Facebook SIN sesión; si él trae el
-      // MP4, el reel se puede abrir aunque la página normal venga vacía.
+      // EL TESTIGO PRIMERO (0.4.2, el informe del teléfono lo sentenció:
+      // reel directo 400/vacío, testigo 200 · 232200 car · MP4 sí): el
+      // reproductor público de incrustar. Es el que usan las webs para
+      // meter vídeos de Facebook SIN sesión; si él trae el MP4, el reel
+      // se puede abrir aunque la página normal venga vacía.
       "https://www.facebook.com/plugins/video.php?href=" +
         encodeURIComponent(dirReel + "/") + "&show_text=false",
+      dirReel,
       "https://www.facebook.com/video/embed?video_id=" + encodeURIComponent(id),
       "https://www.facebook.com/video/video.php?v=" + encodeURIComponent(id),
       "https://www.facebook.com/watch/?v=" + encodeURIComponent(id),

@@ -14,6 +14,25 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+// FaceTrack 0.4.4 — el relevo llega a TIEMPO.
+//
+// La prueba del teléfono con la 0.4.3 (6 dic, 6 capturas) dejó tres
+// verdades: (1) el playback por fin CONFIRMADO en vivo («MP4 HD ·
+// intento 1 · Último fallo: —») — el TESTIGO cura; (2) la búsqueda
+// «anime» siguió en 0 y el informe NO mostró la traza «oculto»: el
+// relevo del navegador oculto estaba bien escrito pero llegaba
+// TARDE — el fetch plano (navegador:400→galletas:400→simple:200,
+// 505 mil letras, 0 vídeos) se comía el presupuesto y el conTope de
+// 12 s lo cortaba antes de que terminara; (3) el Inicio volvió a
+// fallar: cada fila Descubre podía gastar 9 s planos + 12 s de
+// relevo interno, y la suma reventaba el presupuesto de Kino.
+// CURAS: videosDePagina ahora recibe su PRESUPUESTO (planoMs para el
+// fetch plano, relevoMs para el navegador oculto — 0 = sin relevo);
+// la búsqueda recorta el plano a 3.5 s y le da 9.5 s al relevo (el
+// navegador oculto va PRIMERO en prioridad); y el Inicio corre SUS
+// filas SIN relevo y con plano de 5 s, que una portada no puede
+// pagar 12 s por fila.
+
 // FaceTrack 0.4.1 — Descubre en paralelo y a prueba de instancias.
 //
 // La primera prueba del catálogo (16:44) contó la verdad: la 0.4.0
@@ -354,7 +373,7 @@
 // como "facebookexternalhit/1.1" (el rastreador de vistas previas del
 // propio Facebook), que no está limitado.
 
-const VERSION = "0.4.3";
+const VERSION = "0.4.4";
 
 // La cara con la que se piden las páginas (un Chrome de escritorio).
 const UA_PAGINA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -1293,7 +1312,15 @@ function slugDe(s) {
 // Los vídeos de una página (con caché de 30 min). Si la pestaña de vídeos
 // no trae nada, se prueba la raíz de la página: los vídeos de sus
 // publicaciones también viven en el JSON.
-async function videosDePagina(slug) {
+async function videosDePagina(slug, planoMs, relevoMs) {
+  // v0.4.4 — PRESUPUESTO EXPLÍCITO: el teléfono probó que el fetch
+  // plano casi nunca trae vídeos y se comía el reloj (la traza
+  // «oculto» del relevo nunca llegó a escribirse). Quien llama decide:
+  // planoMs para el fetch plano (default 5000) y relevoMs para el
+  // navegador oculto (default 9000; 0 = sin relevo, que es lo que el
+  // Inicio necesita para no reventar el presupuesto de Kino).
+  if (typeof planoMs !== "number" || !(planoMs > 0)) planoMs = 5000;
+  if (typeof relevoMs !== "number" || !(relevoMs >= 0)) relevoMs = 9000;
   const c = cachePag[slug];
   if (c && Date.now() - c.t < 1800000) return c.nodos;
   let nodos = [];
@@ -1306,8 +1333,9 @@ async function videosDePagina(slug) {
   for (let i = 0; i < urls.length && nodos.length === 0; i++) {
     // El buscador tiene un presupuesto: si la primera dirección ya lo gastó,
     // no se espera a la segunda (mejor un aviso honesto que un timeout).
-    if (i > 0 && Date.now() - inicio > 6000) break;
-    const ab = await abrirFacebook(urls[i], 1200000, 9000, false);
+    if (i > 0 && Date.now() - inicio > planoMs * 0.6) break;
+    const topeIntento = Math.min(9000, Math.max(1500, Math.round(planoMs - (Date.now() - inicio))));
+    const ab = await abrirFacebook(urls[i], 1200000, topeIntento, false);
     const etiqueta = i === 0 ? "videos" : "raíz";
     if (ab.r) {
       const texto = ab.r.text();
@@ -1326,11 +1354,11 @@ async function videosDePagina(slug) {
   // esperando la señal de vídeo; ese HTML ya lleva los nodos. La llamada
   // solo procede cuando la persona está usando la app (regla de Kino) y
   // Kino recorta el tiempo al presupuesto que queda de la llamada.
-  if (nodos.length === 0 && typeof kino.browser !== "undefined" && kino.browser && typeof kino.browser.page === "function") {
+  if (relevoMs > 0 && nodos.length === 0 && typeof kino.browser !== "undefined" && kino.browser && typeof kino.browser.page === "function") {
     try {
       const leida = await kino.browser.page(urls[0], {
         waitFor: "browser_native_(hd|sd)_url|playable_url|progressive_url",
-        timeoutMs: 12000,
+        timeoutMs: relevoMs,
       });
       const textoB = leida && typeof leida.html === "string" ? leida.html : "";
       if (textoB) {
@@ -1360,8 +1388,8 @@ async function videosDePagina(slug) {
   return nodos;
 }
 
-async function itemsDePagina(slug, limite, nombrePagina) {
-  const nodos = await videosDePagina(slug);
+async function itemsDePagina(slug, limite, nombrePagina, planoMs, relevoMs) {
+  const nodos = await videosDePagina(slug, planoMs, relevoMs);
   const items = [];
   for (let i = 0; i < nodos.length && items.length < limite; i++) {
     const it = itemDeVideo(nodos[i], nombrePagina, "");
@@ -1797,12 +1825,13 @@ export async function search(query) {
   // ¿Nombre de una página? (los nombres de Facebook no llevan espacios)
   if (/^[A-Za-z0-9.\-_]{2,60}$/.test(q)) {
     trazaBusqueda = "página: " + q;
-    // v0.4.3 — TOPE DE 12 s (con el relevo del navegador oculto dentro;
-    // antes 9 s: el informe del teléfono mostró la búsqueda muriendo
-    // contra los 15 s de Kino con «Ningún plugin respondió»): la página
-    // en vivo corre con cinta y si no llega, la memoria local responde.
+    // v0.4.4 — EL RELEVO EN PRIMERA FILA (lección del teléfono: el fetch
+    // plano se comía el reloj y el navegador oculto nunca entraba): el
+    // plano se recorta a 3.5 s y el navegador oculto recibe 9.5 s, con
+    // cinta total de 13.5 s contra los ~15 s de Kino. Si ni así llega,
+    // la memoria local responde.
     let items = [];
-    try { items = (await conTope(itemsDePagina(q, 30, ""), 12000)) || []; } catch (ePag) { items = []; }
+    try { items = (await conTope(itemsDePagina(q, 30, "", 3500, 9500), 13500)) || []; } catch (ePag) { items = []; }
     if (items.length > 0) return items;
     // La página no trajo vídeos: queda la búsqueda LOCAL en la
     // memoria (la puerta de palabras de Facebook está cerrada).
@@ -1830,7 +1859,7 @@ export async function search(query) {
   if (slugTexto) {
     trazaBusqueda = "página (por nombre): " + slugTexto + " ‖ " + trazaBusqueda;
     let itemsT = [];
-    try { itemsT = (await conTope(itemsDePagina(slugTexto, 30, ""), 12000)) || []; } catch (eT) { itemsT = []; }
+    try { itemsT = (await conTope(itemsDePagina(slugTexto, 30, "", 3500, 9500), 13500)) || []; } catch (eT) { itemsT = []; }
     if (itemsT.length > 0) return itemsT;
   }
   const nMemoria = cargarMemoria().length;
@@ -1866,7 +1895,11 @@ export async function home() {
       if (!slug || yaGuardada[slug.toLowerCase()] || yaPedida[slug.toLowerCase()]) continue;
       yaPedida[slug.toLowerCase()] = true;
       const titulo = DESCUBRE[d].fila || slug;
-      promesasDesc.push(conTope(itemsDePagina(slug, 14, titulo), 9000).then(function (items) {
+      // v0.4.4 — SIN relevo y plano de 5 s: una portada no puede pagar
+      // 12 s de navegador oculto por fila (el Inicio de la 0.4.3
+      // reventó el presupuesto justo por eso). El relevo queda para la
+      // búsqueda y el «Ver más», que corren solos.
+      promesasDesc.push(conTope(itemsDePagina(slug, 14, titulo, 5000, 0), 8000).then(function (items) {
         return { slug: slug, titulo: titulo, items: items };
       }));
     }
@@ -1892,7 +1925,7 @@ export async function home() {
     // que falten se quedan para la próxima (la caché ayuda).
     if (Date.now() - inicio > 13000 && filas.length > 0) break;
     try {
-      const items = await itemsDePagina(pags[i].slug, 14, pags[i].nombre);
+      const items = await itemsDePagina(pags[i].slug, 14, pags[i].nombre, 5000, 0);
       if (items.length > 0) {
         ok = ok + 1;
         filas.push({
@@ -2308,3 +2341,4 @@ export async function action(key) {
   try { kino.storage.set("fbFuera", "1"); } catch (e) { /* sin almacén */ }
   return { message: "Sesión cerrada en FaceTrack. Para borrar las cookies del todo, vacía los tres campos de abajo." };
 }
+

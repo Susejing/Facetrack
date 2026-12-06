@@ -354,7 +354,7 @@
 // como "facebookexternalhit/1.1" (el rastreador de vistas previas del
 // propio Facebook), que no está limitado.
 
-const VERSION = "0.4.2";
+const VERSION = "0.4.3";
 
 // La cara con la que se piden las páginas (un Chrome de escritorio).
 const UA_PAGINA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -1318,6 +1318,32 @@ async function videosDePagina(slug) {
       visto.push(etiqueta + " ✗ " + ab.traza.join(","));
     }
   }
+  // v0.4.3 — EL RELEVO DEL NAVEGADOR OCULTO (kino.browser.page): el HTML
+  // plano de las páginas de Facebook ya no trae los vídeos (los arma
+  // JavaScript después: el informe del teléfono contó 505 mil letras y
+  // 0 vídeos). Si el fetch no trajo nada, la página se abre en la vista
+  // web oculta de Kino — que SÍ ejecuta los scripts — con waitFor
+  // esperando la señal de vídeo; ese HTML ya lleva los nodos. La llamada
+  // solo procede cuando la persona está usando la app (regla de Kino) y
+  // Kino recorta el tiempo al presupuesto que queda de la llamada.
+  if (nodos.length === 0 && typeof kino.browser !== "undefined" && kino.browser && typeof kino.browser.page === "function") {
+    try {
+      const leida = await kino.browser.page(urls[0], {
+        waitFor: "browser_native_(hd|sd)_url|playable_url|progressive_url",
+        timeoutMs: 12000,
+      });
+      const textoB = leida && typeof leida.html === "string" ? leida.html : "";
+      if (textoB) {
+        const halladosB = videosDeHtml(textoB);
+        visto.push("oculto " + Math.round(textoB.length / 1000) + "k/V:" + halladosB.length);
+        if (halladosB.length > 0) nodos = halladosB;
+      } else {
+        visto.push("oculto sin HTML");
+      }
+    } catch (eB) {
+      visto.push("oculto ✗ " + String((eB && eB.message) || eB).slice(0, 50));
+    }
+  }
   trazaPaginas = (slug + ": " + visto.join(" ‖ ")).slice(0, 200);
   // Los más nuevos primero cuando se sabe cuándo se publicaron.
   nodos.sort(function (a, b) {
@@ -1771,11 +1797,12 @@ export async function search(query) {
   // ¿Nombre de una página? (los nombres de Facebook no llevan espacios)
   if (/^[A-Za-z0-9.\-_]{2,60}$/.test(q)) {
     trazaBusqueda = "página: " + q;
-    // v0.4.2 — TOPE DE 9 s (el informe del teléfono: la búsqueda moría
+    // v0.4.3 — TOPE DE 12 s (con el relevo del navegador oculto dentro;
+    // antes 9 s: el informe del teléfono mostró la búsqueda muriendo
     // contra los 15 s de Kino con «Ningún plugin respondió»): la página
     // en vivo corre con cinta y si no llega, la memoria local responde.
     let items = [];
-    try { items = (await conTope(itemsDePagina(q, 30, ""), 9000)) || []; } catch (ePag) { items = []; }
+    try { items = (await conTope(itemsDePagina(q, 30, ""), 12000)) || []; } catch (ePag) { items = []; }
     if (items.length > 0) return items;
     // La página no trajo vídeos: queda la búsqueda LOCAL en la
     // memoria (la puerta de palabras de Facebook está cerrada).
@@ -1803,7 +1830,7 @@ export async function search(query) {
   if (slugTexto) {
     trazaBusqueda = "página (por nombre): " + slugTexto + " ‖ " + trazaBusqueda;
     let itemsT = [];
-    try { itemsT = (await conTope(itemsDePagina(slugTexto, 30, ""), 9000)) || []; } catch (eT) { itemsT = []; }
+    try { itemsT = (await conTope(itemsDePagina(slugTexto, 30, ""), 12000)) || []; } catch (eT) { itemsT = []; }
     if (itemsT.length > 0) return itemsT;
   }
   const nMemoria = cargarMemoria().length;
